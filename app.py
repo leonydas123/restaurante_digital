@@ -3,6 +3,20 @@ import streamlit as st
 st.markdown(
     """
     <style>
+    /* Esconde o rodapé e o botão de fullscreen do Streamlit */
+    #MainMenu {visibility: hidden;}
+    footer {visibility: hidden;}
+    header {visibility: hidden;}
+    .stAppDeployButton {display: none;}
+    button[title="View fullscreen"] {visibility: hidden;}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+st.markdown(
+    """
+    <style>
     /* Esconde o menu superior, rodapé e botão de gerenciar do Streamlit Cloud */
     #MainMenu {visibility: hidden;}
     footer {visibility: hidden;}
