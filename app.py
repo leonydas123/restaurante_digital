@@ -16,7 +16,6 @@ import shutil
 DB_FILE = "restaurante.db"
 PASTA_IMAGENS = "imagens_produtos"
 LOGO_ARQUIVOS = ["logo_tempero.png", "logo_tempero.jpg", "logo_tempero.jpeg"]
-JANELA_ALTERACAO_SEG = 180  # cliente pode desfazer/alterar o pedido por 3 minutos
 STATUS_PEDIDO = ["Pendente", "Em Preparo", "Pronto p/ Retirada", "Pago / Concluído", "Cancelado"]
 CATEGORIAS_ESTOQUE = ["Bebidas", "Cozinha / Estocáveis", "Verduras", "Embalagens e Marmitas"]
 TIPOS_FORNECEDOR = ["Carnes", "Verduras e Legumes", "Bebidas", "Frutas / Polpas", "Embalagens",
@@ -30,25 +29,45 @@ def senha_admin():
         return os.environ.get("ADMIN_PASSWORD", "1234")
 
 
-def achar_logo():
+def ler_config_bruta(chave):
+    """Lê uma configuração direto do banco (usado antes do init_db)."""
+    try:
+        conn = sqlite3.connect(DB_FILE)
+        row = conn.execute("SELECT valor FROM configuracoes WHERE chave = ?", (chave,)).fetchone()
+        conn.close()
+        return json.loads(row[0]) if row else {}
+    except Exception:
+        return {}
+
+
+def obter_logo():
+    """Retorna (bytes, mime) da logo: primeiro a enviada no painel, depois arquivo local."""
+    cfg = ler_config_bruta("logo")
+    if cfg.get("b64"):
+        try:
+            return base64.b64decode(cfg["b64"]), cfg.get("mime", "image/png")
+        except Exception:
+            pass
     for nome in LOGO_ARQUIVOS:
         if os.path.exists(nome):
-            return nome
-    return None
+            with open(nome, "rb") as f:
+                return f.read(), ("image/png" if nome.endswith(".png") else "image/jpeg")
+    return None, None
 
 
-LOGO = achar_logo()
+LOGO_BYTES, LOGO_MIME = obter_logo()
 
 icone_pagina = "🍽️"
-if LOGO:
+if LOGO_BYTES:
     try:
+        import io
         from PIL import Image
-        icone_pagina = Image.open(LOGO)
+        icone_pagina = Image.open(io.BytesIO(LOGO_BYTES))
     except Exception:
         icone_pagina = "🍽️"
 
 st.set_page_config(
-    page_title="Restaurante Temperô",
+    page_title=ler_config_bruta("geral").get("nome_restaurante", "Restaurante"),
     page_icon=icone_pagina,
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -228,6 +247,9 @@ GERAL_PADRAO = {
     "horario_funcionamento": "Segunda a sábado, das 11h às 14h",
     "mensagem_boas_vindas": "Faça seu pedido rapidinho e retire na hora combinada. 😊",
     "pedidos_abertos": True,
+    "janela_alteracao_min": 3,
+    "callmebot_telefone": "",
+    "callmebot_apikey": "",
 }
 
 
@@ -330,28 +352,33 @@ def estornar_itens(conn, itens):
                 conn.execute("UPDATE rendimento_carnes SET qtd_atual_disponivel = ? WHERE id = ?", (nova, r["id"]))
 
 
-def validar_estoque(itens):
-    """Soma o que o carrinho precisa e confere com o que existe. Retorna lista de problemas."""
+def validar_estoque(itens, antigos=None):
+    """Confere se o carrinho cabe no estoque. 'antigos' = itens do pedido sendo alterado (já baixados)."""
     problemas = []
-    por_estoque, por_carne = {}, {}
-    nomes = {}
+    por_estoque, por_carne, nomes = {}, {}, {}
+    cred_estoque, cred_carne = {}, {}
     for it in itens:
         if it.get("estoque_id"):
             por_estoque[it["estoque_id"]] = por_estoque.get(it["estoque_id"], 0) + it["quantidade"]
             nomes[it["estoque_id"]] = it["item_principal"]
         if it.get("carne"):
             por_carne[it["carne"]] = por_carne.get(it["carne"], 0) + it["quantidade"]
+    for it in (antigos or []):
+        if it.get("estoque_id"):
+            cred_estoque[it["estoque_id"]] = cred_estoque.get(it["estoque_id"], 0) + it["quantidade"]
+        if it.get("carne"):
+            cred_carne[it["carne"]] = cred_carne.get(it["carne"], 0) + it["quantidade"]
     conn = get_db_connection()
     for eid, qtd in por_estoque.items():
         row = conn.execute("SELECT item, qtd FROM estoque WHERE id = ?", (eid,)).fetchone()
-        if not row or float(row["qtd"]) < qtd:
-            disp = int(row["qtd"]) if row else 0
-            problemas.append(f"{row['item'] if row else nomes[eid]}: só restam {disp} un.")
+        disp = (float(row["qtd"]) if row else 0) + cred_estoque.get(eid, 0)
+        if disp < qtd:
+            problemas.append(f"{row['item'] if row else nomes[eid]}: só restam {int(disp)} un.")
     conn.close()
     for carne, qtd in por_carne.items():
         rest = carne_restante(carne)
-        if rest is not None and rest < qtd:
-            problemas.append(f"{carne}: só restam {int(rest)} porções.")
+        if rest is not None and rest + cred_carne.get(carne, 0) < qtd:
+            problemas.append(f"{carne}: só restam {int(rest + cred_carne.get(carne, 0))} porções.")
     return problemas
 
 
@@ -399,14 +426,27 @@ def deletar_pedido(id_ped):
     conn.close()
 
 
-def pedido_dentro_da_janela(pid):
+def pedido_dentro_da_janela(pid, seg_janela):
+    """Segundos que ainda restam para o cliente alterar/cancelar (0 = prazo encerrado)."""
     conn = get_db_connection()
     row = conn.execute("SELECT criado_em, estado FROM pedidos WHERE id = ?", (pid,)).fetchone()
     conn.close()
     if not row or row["estado"] != "Pendente" or not row["criado_em"]:
         return 0
     seg = (datetime.now() - datetime.fromisoformat(row["criado_em"])).total_seconds()
-    return max(0, int(JANELA_ALTERACAO_SEG - seg))
+    return max(0, int(seg_janela - seg))
+
+
+def atualizar_pedido(pid, cliente, telefone, horario, pedido_str, total, pagamento, nota_info, itens_novos, itens_antigos):
+    conn = get_db_connection()
+    estornar_itens(conn, itens_antigos)
+    baixar_itens(conn, itens_novos)
+    conn.execute("""UPDATE pedidos SET cliente=?, telefone=?, horario_retirada=?, pedido=?, total=?,
+                    pagamento=?, nota_info=?, itens_json=? WHERE id=?""",
+                 (cliente, telefone, horario, pedido_str, float(total), pagamento, nota_info,
+                  json.dumps(itens_novos), pid))
+    conn.commit()
+    conn.close()
 
 
 # ----- Fornecedores / Donos / Cupons (CRUD simples) -----
@@ -521,11 +561,9 @@ div[data-testid="stExpander"] {{ border-radius: 12px !important; border: 1px sol
 
 def cabecalho(titulo, subtitulo):
     img_html = ""
-    if LOGO:
-        with open(LOGO, "rb") as f:
-            b64 = base64.b64encode(f.read()).decode()
-        mime = "image/png" if LOGO.endswith(".png") else "image/jpeg"
-        img_html = f"<img src='data:{mime};base64,{b64}' alt='Logo'/>"
+    if LOGO_BYTES:
+        b64 = base64.b64encode(LOGO_BYTES).decode()
+        img_html = f"<img src='data:{LOGO_MIME};base64,{b64}' alt='Logo'/>"
     st.markdown(f"<div class='app-header'>{img_html}<h1>{titulo}</h1><p>{subtitulo}</p></div>",
                 unsafe_allow_html=True)
 
@@ -537,11 +575,108 @@ def badge_status(estado):
 
 
 # ==========================================
+# ENVIO AUTOMÁTICO PARA O WHATSAPP + TELA "MEU PEDIDO"
+# ==========================================
+def enviar_callmebot(telefone, apikey, texto):
+    """Envia mensagem de WhatsApp ao dono via CallMeBot (serviço gratuito de terceiros)."""
+    import urllib.request
+    tel = so_digitos(telefone)
+    if not tel or not apikey:
+        return False, "Envio automático não configurado."
+    url = "https://api.callmebot.com/whatsapp.php?" + urllib.parse.urlencode(
+        {"phone": "+" + tel, "text": texto, "apikey": apikey})
+    try:
+        with urllib.request.urlopen(url, timeout=12) as r:
+            corpo = r.read().decode("utf-8", "ignore")
+            return (r.status == 200 and "error" not in corpo.lower()), corpo[:200]
+    except Exception as e:
+        return False, str(e)
+
+
+def notificar_dono(texto, geral):
+    tel = geral.get("callmebot_telefone") or geral.get("whatsapp")
+    ok, _ = enviar_callmebot(tel, geral.get("callmebot_apikey", ""), texto)
+    return ok
+
+
+@st.fragment(run_every=20)
+def aviso_novos_pedidos():
+    n = int(df_query("SELECT COUNT(*) AS c FROM pedidos WHERE estado = 'Pendente'").iloc[0]["c"])
+    anterior = st.session_state.get("_n_pend", n)
+    if n > anterior:
+        st.toast(f"🔔 Novo pedido chegou! Pendentes: {n}")
+    st.session_state["_n_pend"] = n
+    if n:
+        st.warning(f"🔔 {n} pedido(s) pendente(s) aguardando você. (Esta mensagem atualiza sozinha a cada 20s)")
+
+
+def tela_meu_pedido(pid, geral):
+    df = df_query("SELECT * FROM pedidos WHERE id = ?", (pid,))
+    if df.empty:
+        st.session_state.ver_pedido_id = None
+        st.rerun()
+        return
+    p = df.iloc[0].to_dict()
+    seg_janela = int(geral["janela_alteracao_min"]) * 60
+    restante = pedido_dentro_da_janela(pid, seg_janela)
+    info = st.session_state.get("wa_info") or {}
+    recem = info.get("pid") == pid
+
+    st.markdown(f"<div class='passo'>📦 Pedido #{pid}</div>", unsafe_allow_html=True)
+    if p["estado"] == "Cancelado":
+        st.error("Este pedido foi cancelado.")
+    elif recem and info.get("ok"):
+        st.success("✅ Pedido enviado! O restaurante já recebeu.")
+    elif recem:
+        st.success("✅ Pedido registrado no sistema do restaurante!")
+        st.info("Para o restaurante ser avisado agora mesmo, toque no botão abaixo e envie a mensagem.")
+        st.link_button("💬 Avisar o restaurante no WhatsApp", info.get("link", ""))
+
+    st.markdown(badge_status(p["estado"]), unsafe_allow_html=True)
+    st.write(f"👤 {p['cliente']}  |  ⏰ Retirada: **{p['horario_retirada']}**")
+    for linha in str(p["pedido"]).split(" | "):
+        st.write(f"• {linha}")
+    st.write(f"💳 {p['pagamento']}")
+    st.markdown(f"### 💰 Total: {moeda(p['total'])}")
+
+    if restante > 0:
+        st.info(f"✏️ Você ainda pode alterar ou cancelar por {restante // 60}min {restante % 60:02d}s.")
+        c1, c2 = st.columns(2)
+        if c1.button("✏️ Alterar meu pedido"):
+            itens = json.loads(p["itens_json"] or "[]")
+            if any("preco" not in it for it in itens):
+                st.error("Este pedido não pode ser alterado por aqui. Fale com o restaurante.")
+            elif pedido_dentro_da_janela(pid, seg_janela) > 0:
+                st.session_state.carrinho_atual = itens
+                st.session_state.editando_pedido_id = pid
+                st.session_state.ver_pedido_id = None
+                flash("Ajuste o carrinho e toque em “Salvar alterações”.", "info")
+                st.rerun()
+        if c2.button("❌ Cancelar pedido"):
+            if pedido_dentro_da_janela(pid, seg_janela) > 0:
+                atualizar_status_pedido(pid, "Cancelado")
+                notificar_dono(f"❌ PEDIDO #{pid} CANCELADO pelo cliente {p['cliente']}.", geral)
+                flash("Pedido cancelado.", "info")
+                st.rerun()
+    elif p["estado"] not in ("Cancelado",):
+        st.caption("O prazo para alterar já passou. Se precisar mudar algo, fale com o restaurante:")
+        st.link_button("💬 Falar com o restaurante",
+                       link_whatsapp(geral["whatsapp"], f"Olá! Sobre o meu pedido #{pid} ({p['cliente']})..."))
+
+    n1, n2 = st.columns(2)
+    if n1.button("🔄 Atualizar status"):
+        st.rerun()
+    if n2.button("🍽️ Fazer novo pedido"):
+        st.session_state.ver_pedido_id = None
+        st.rerun()
+
+
+# ==========================================
 # ESTADO DA SESSÃO
 # ==========================================
 for chave, valor in {"modo_admin": False, "form_refeicao_key": 0, "form_bebida_key": 0,
                      "form_suco_key": 0, "carrinho_atual": [], "ultimo_pedido_id": None,
-                     "ultimo_link_wa": ""}.items():
+                     "ver_pedido_id": None, "editando_pedido_id": None, "wa_info": None}.items():
     if chave not in st.session_state:
         st.session_state[chave] = valor
 
@@ -556,6 +691,7 @@ precos_sucos = carregar_config("precos_sucos")
 if st.session_state.modo_admin:
     cabecalho("🔒 Painel de Gestão", f"{geral['nome_restaurante']} — tudo fica salvo permanentemente")
     mostrar_flash()
+    aviso_novos_pedidos()
 
     if st.button("⬅️ Voltar para a Visão do Cliente"):
         st.session_state.modo_admin = False
@@ -957,11 +1093,59 @@ if st.session_state.modo_admin:
         hor_r = st.text_input("Horário de funcionamento:", value=geral["horario_funcionamento"])
         msg_r = st.text_input("Mensagem de boas-vindas:", value=geral["mensagem_boas_vindas"])
         abertos_r = st.toggle("Receber pedidos agora", value=geral["pedidos_abertos"])
+        janela_r = st.number_input("Minutos que o cliente pode alterar/cancelar o pedido:", min_value=0, max_value=30,
+                                   value=int(geral["janela_alteracao_min"]), step=1)
+        st.markdown("##### 📲 Envio automático do pedido para o WhatsApp do restaurante")
+        with st.expander("Como ativar (grátis, cerca de 2 minutos)"):
+            st.markdown(
+                "O site não consegue enviar WhatsApp sozinho sem um serviço de envio. Esta opção usa o **CallMeBot**, "
+                "um serviço gratuito de terceiros (não oficial do WhatsApp).\n\n"
+                "1. Acesse **callmebot.com/blog/free-api-whatsapp-messages/** e siga o passo a passo: "
+                "você salva o contato do bot e manda uma mensagem de autorização pelo WhatsApp.\n"
+                "2. O bot responde com uma **chave (apikey)**.\n"
+                "3. Cole abaixo o número que vai receber os pedidos (com 55 + DDD) e a chave, salve e use o botão de teste.\n\n"
+                "Sem isso, o pedido continua indo para o painel, e o cliente vê um botão para avisar o restaurante pelo WhatsApp.")
+        cb_tel = st.text_input("Número que recebe os pedidos (55 + DDD + número):",
+                               value=geral.get("callmebot_telefone") or geral["whatsapp"])
+        cb_key = st.text_input("Chave (apikey) do CallMeBot:", value=geral.get("callmebot_apikey", ""), type="password")
+        if st.button("🧪 Enviar mensagem de teste"):
+            ok_t, resp_t = enviar_callmebot(cb_tel, cb_key, f"✅ Teste do sistema {nome_r}: envio automático funcionando!")
+            (st.success if ok_t else st.error)("Mensagem de teste enviada! Veja seu WhatsApp." if ok_t else f"Não foi possível enviar: {resp_t}")
         if st.button("💾 Salvar configurações", type="primary"):
             salvar_config("geral", {"nome_restaurante": nome_r, "whatsapp": so_digitos(wa_r),
                                     "horario_funcionamento": hor_r, "mensagem_boas_vindas": msg_r,
-                                    "pedidos_abertos": abertos_r})
+                                    "pedidos_abertos": abertos_r,
+                                    "janela_alteracao_min": int(janela_r),
+                                    "callmebot_telefone": so_digitos(cb_tel),
+                                    "callmebot_apikey": cb_key.strip()})
             flash("Configurações salvas!")
+            st.rerun()
+
+        st.divider()
+        st.markdown("#### 🖼️ Logo / Marca do Restaurante")
+        st.caption("Aparece no topo do sistema e no ícone da aba. Use uma imagem quadrada, de preferência PNG.")
+        if LOGO_BYTES:
+            st.image(LOGO_BYTES, width=120)
+        nova_logo = st.file_uploader("Enviar nova logo:", type=["png", "jpg", "jpeg"], key="upload_logo")
+        l1, l2 = st.columns(2)
+        if nova_logo and l1.button("💾 Usar esta logo", type="primary"):
+            try:
+                import io
+                from PIL import Image, ImageOps
+                img = ImageOps.exif_transpose(Image.open(io.BytesIO(nova_logo.getvalue()))).convert("RGBA")
+                img.thumbnail((400, 400))
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+                salvar_config("logo", {"b64": base64.b64encode(buf.getvalue()).decode(), "mime": "image/png"})
+                flash("Logo atualizada!")
+                st.rerun()
+            except Exception:
+                st.error("Não consegui ler essa imagem. Tente outra (PNG ou JPG).")
+        if LOGO_BYTES and l2.button("🗑️ Remover logo"):
+            salvar_config("logo", {})
+            for nome in LOGO_ARQUIVOS:
+                pass
+            flash("Logo removida. (Se existir logo_tempero.png no GitHub, ela volta a ser usada.)")
             st.rerun()
 
         st.divider()
@@ -993,28 +1177,40 @@ else:
     st.caption(f"🕒 {geral['horario_funcionamento']}")
     mostrar_flash()
 
-    if not geral["pedidos_abertos"]:
+    if st.session_state.ver_pedido_id:
+        tela_meu_pedido(st.session_state.ver_pedido_id, geral)
+    elif not geral["pedidos_abertos"]:
         st.warning("😴 No momento não estamos recebendo pedidos. Volte no nosso horário de funcionamento!")
     else:
-        # --- Pedido recém-enviado: janela de 3 minutos para alterar ---
-        pid_recente = st.session_state.ultimo_pedido_id
-        if pid_recente:
-            restante = pedido_dentro_da_janela(pid_recente)
-            if restante > 0:
-                st.success(f"✅ Pedido #{pid_recente} registrado! Falta só enviar pelo WhatsApp.")
-                st.link_button("👉 Abrir WhatsApp e enviar pedido", st.session_state.ultimo_link_wa)
-                st.info(f"Errou algo? Você pode desfazer e alterar por mais {restante // 60}min {restante % 60:02d}s.")
-                if st.button("↩️ Desfazer e alterar meu pedido"):
-                    itens_json = df_query("SELECT itens_json FROM pedidos WHERE id = ?", (pid_recente,))
-                    atualizar_status_pedido(pid_recente, "Cancelado")
-                    if not itens_json.empty:
-                        st.session_state.carrinho_atual = json.loads(itens_json.iloc[0]["itens_json"])
-                    st.session_state.ultimo_pedido_id = None
-                    flash("Pedido desfeito. Seus itens voltaram para o carrinho!", "info")
-                    st.rerun()
-                st.divider()
-            else:
-                st.session_state.ultimo_pedido_id = None
+        # --- Acompanhar pedido já feito ---
+        if st.session_state.ultimo_pedido_id and not st.session_state.editando_pedido_id:
+            if st.button(f"📦 Ver meu pedido #{st.session_state.ultimo_pedido_id}"):
+                st.session_state.ver_pedido_id = st.session_state.ultimo_pedido_id
+                st.rerun()
+        if not st.session_state.editando_pedido_id:
+            with st.expander("🔎 Já fez um pedido? Acompanhe aqui"):
+                lk1, lk2 = st.columns(2)
+                num_busca = lk1.text_input("Número do pedido:", key="busca_num")
+                tel_busca = lk2.text_input("Seu WhatsApp (o mesmo do pedido):", key="busca_tel")
+                if st.button("Ver pedido", key="btn_busca_ped"):
+                    if so_digitos(num_busca) and so_digitos(tel_busca):
+                        achou = df_query("SELECT id FROM pedidos WHERE id = ? AND telefone = ?",
+                                         (int(so_digitos(num_busca)), so_digitos(tel_busca)))
+                        if achou.empty:
+                            st.error("Não encontrei esse pedido. Confira o número e o telefone.")
+                        else:
+                            st.session_state.ver_pedido_id = int(achou.iloc[0]["id"])
+                            st.rerun()
+                    else:
+                        st.error("Preencha o número do pedido e o telefone.")
+        else:
+            st.info(f"✏️ Você está alterando o pedido #{st.session_state.editando_pedido_id}. "
+                    "Ajuste o carrinho e toque em “Salvar alterações”.")
+            if st.button("Desistir da alteração"):
+                st.session_state.ver_pedido_id = st.session_state.editando_pedido_id
+                st.session_state.editando_pedido_id = None
+                st.session_state.carrinho_atual = []
+                st.rerun()
 
         # --- Passo 1: dados ---
         st.markdown("<div class='passo'>1️⃣ Seus dados</div>", unsafe_allow_html=True)
@@ -1185,25 +1381,46 @@ else:
             forma_pagamento = fp1.selectbox("Forma de pagamento:", ["Pix", "Dinheiro", "Cartão na Retirada"])
             info_formal = fp2.selectbox("Deseja nota fiscal?", ["Não", "Sim"])
 
+            editando = st.session_state.editando_pedido_id
             b1, b2 = st.columns([3, 1])
-            if b1.button("🚀 Finalizar pedido", type="primary"):
+            if b1.button("💾 Salvar alterações" if editando else "🚀 Enviar pedido", type="primary"):
                 if exige_dados():
-                    problemas = validar_estoque(st.session_state.carrinho_atual)
+                    seg_janela = int(geral["janela_alteracao_min"]) * 60
+                    if editando and pedido_dentro_da_janela(editando, seg_janela) == 0:
+                        st.session_state.ver_pedido_id = editando
+                        st.session_state.editando_pedido_id = None
+                        st.session_state.carrinho_atual = []
+                        flash("O prazo para alterar acabou. Seu pedido original foi mantido.", "warning")
+                        st.rerun()
+                    antigos = []
+                    if editando:
+                        ant = df_query("SELECT itens_json FROM pedidos WHERE id = ?", (editando,))
+                        antigos = json.loads(ant.iloc[0]["itens_json"] or "[]") if not ant.empty else []
+                    problemas = validar_estoque(st.session_state.carrinho_atual, antigos)
                     if problemas:
                         st.error("Ops! Alguns itens acabaram enquanto você montava o pedido:\n\n- " + "\n- ".join(problemas)
                                  + "\n\nRemova ou ajuste esses itens e tente de novo.")
                     else:
                         linhas = [f"{it['item_principal']}" + (f" ({it['detalhes']})" if it.get("detalhes") else "") + f" - {moeda(it['preco'])}"
                                   for it in st.session_state.carrinho_atual]
-                        itens_estoque = [{k: it[k] for k in ("quantidade", "estoque_id", "carne", "item_principal") if k in it}
-                                         for it in st.session_state.carrinho_atual]
-                        pid = salvar_pedido(date.today(), nome_cliente.strip(), so_digitos(telefone_cliente), horario_retirada,
-                                            " | ".join(linhas), total_geral, forma_pagamento, info_formal, itens_estoque)
-                        texto_wa = (f"*NOVO PEDIDO #{pid}*\nCliente: {nome_cliente}\nRetirada: {horario_retirada}\n\n"
+                        itens_salvar = [dict(it) for it in st.session_state.carrinho_atual]
+                        if editando:
+                            atualizar_pedido(editando, nome_cliente.strip(), so_digitos(telefone_cliente), horario_retirada,
+                                             " | ".join(linhas), total_geral, forma_pagamento, info_formal, itens_salvar, antigos)
+                            pid, titulo = editando, f"✏️ *PEDIDO #{editando} ALTERADO*"
+                        else:
+                            pid = salvar_pedido(date.today(), nome_cliente.strip(), so_digitos(telefone_cliente), horario_retirada,
+                                                " | ".join(linhas), total_geral, forma_pagamento, info_formal, itens_salvar)
+                            titulo = f"*NOVO PEDIDO #{pid}*"
+                        texto_wa = (f"{titulo}\nCliente: {nome_cliente}\nTelefone: {so_digitos(telefone_cliente)}\nRetirada: {horario_retirada}\n\n"
                                     + "\n".join(f"• {l}" for l in linhas)
                                     + f"\n\nPagamento: {forma_pagamento}\n*Total: {moeda(total_geral)}*")
-                        st.session_state.ultimo_link_wa = link_whatsapp(geral["whatsapp"], texto_wa)
+                        enviado = notificar_dono(texto_wa, geral)
+                        st.session_state.wa_info = {"pid": pid, "ok": enviado,
+                                                    "link": link_whatsapp(geral["whatsapp"], texto_wa)}
                         st.session_state.ultimo_pedido_id = pid
+                        st.session_state.ver_pedido_id = pid
+                        st.session_state.editando_pedido_id = None
                         st.session_state.carrinho_atual = []
                         st.rerun()
             if b2.button("🗑️ Esvaziar"):
