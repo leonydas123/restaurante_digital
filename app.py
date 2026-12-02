@@ -1,4 +1,19 @@
 import streamlit as st
+
+st.markdown(
+    """
+    <style>
+    /* Esconde o menu superior, rodapé e botão de gerenciar do Streamlit Cloud */
+    #MainMenu {visibility: hidden;}
+    footer {visibility: hidden;}
+    header {visibility: hidden;}
+    .stAppDeployButton {display: none;}
+    div[data-testid="stStatusWidget"] {visibility: hidden;}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
 import pandas as pd
 from datetime import date
 import urllib.parse
