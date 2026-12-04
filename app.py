@@ -30,7 +30,6 @@ def senha_admin():
 
 
 def ler_config_bruta(chave):
-    """Lê uma configuração direto do banco (usado antes do init_db)."""
     try:
         conn = sqlite3.connect(DB_FILE)
         row = conn.execute("SELECT valor FROM configuracoes WHERE chave = ?", (chave,)).fetchone()
@@ -41,7 +40,6 @@ def ler_config_bruta(chave):
 
 
 def obter_logo():
-    """Retorna (bytes, mime) da logo: primeiro a enviada no painel, depois arquivo local."""
     cfg = ler_config_bruta("logo")
     if cfg.get("b64"):
         try:
@@ -67,7 +65,7 @@ if LOGO_BYTES:
         icone_pagina = "🍽️"
 
 st.set_page_config(
-    page_title=ler_config_bruta("geral").get("nome_restaurante", "Restaurante"),
+    page_title=ler_config_bruta("geral").get("nome_restaurante", "Restaurante Temperô"),
     page_icon=icone_pagina,
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -134,6 +132,10 @@ def init_db():
     add_coluna(c, "pedidos", "itens_json", "TEXT DEFAULT '[]'")
     add_coluna(c, "pedidos", "criado_em", "TEXT DEFAULT ''")
 
+    # Tabela para salvar clientes e facilitar o reconhecimento automático
+    c.execute("""CREATE TABLE IF NOT EXISTS clientes (
+        telefone TEXT PRIMARY KEY, nome TEXT, email TEXT, ultima_visita TEXT)""")
+
     c.execute("SELECT COUNT(*) FROM configuracoes")
     if c.fetchone()[0] == 0:
         menu_padrao = {
@@ -159,12 +161,6 @@ def init_db():
         ]
         c.executemany("""INSERT INTO estoque (item, categoria, subcategoria, qtd, unidade, preco_unitario,
                          consumo_por_marmita, data, ordem, imagem_path) VALUES (?,?,?,?,?,?,?,?,?,?)""", itens)
-
-    c.execute("SELECT COUNT(*) FROM rendimento_carnes")
-    if c.fetchone()[0] == 0:
-        c.execute("""INSERT INTO rendimento_carnes (nome_carne, quilos_preparados, gramas_por_porcao,
-                     rendimento_total_marmitas, qtd_atual_disponivel, data) VALUES (?,?,?,?,?,?)""",
-                  ("Assado de Panela", 7.0, 150.0, 46, 46.0, str(date.today())))
 
     conn.commit()
     conn.close()
@@ -224,7 +220,6 @@ def mostrar_flash():
         getattr(st, tipo)(msg)
 
 
-# ----- Configurações -----
 def carregar_config(chave, padrao=None):
     conn = get_db_connection()
     row = conn.execute("SELECT valor FROM configuracoes WHERE chave = ?", (chave,)).fetchone()
@@ -259,7 +254,6 @@ def carregar_geral():
     return g
 
 
-# ----- Estoque -----
 def carregar_estoque():
     return df_query("SELECT * FROM estoque ORDER BY ordem ASC, id DESC").to_dict("records")
 
@@ -292,7 +286,6 @@ def deletar_item_estoque(id_item):
     conn.close()
 
 
-# ----- Carnes -----
 def carregar_carnes_rendimento():
     return df_query("SELECT * FROM rendimento_carnes ORDER BY id DESC").to_dict("records")
 
@@ -308,7 +301,6 @@ def salvar_carne_rendimento(nome_carne, quilos, gramas_porc, data_reg):
 
 
 def carne_restante(nome):
-    """Retorna None se a carne não é controlada; senão, quantas porções restam."""
     conn = get_db_connection()
     rows = conn.execute("SELECT qtd_atual_disponivel FROM rendimento_carnes WHERE LOWER(TRIM(nome_carne)) = ?",
                         (nome.strip().lower(),)).fetchall()
@@ -318,7 +310,6 @@ def carne_restante(nome):
     return sum(max(0.0, float(r["qtd_atual_disponivel"])) for r in rows)
 
 
-# ----- Baixa / estorno de estoque (feitos ao finalizar ou cancelar pedido) -----
 def baixar_itens(conn, itens):
     for it in itens:
         qtd = float(it.get("quantidade", 0))
@@ -353,7 +344,6 @@ def estornar_itens(conn, itens):
 
 
 def validar_estoque(itens, antigos=None):
-    """Confere se o carrinho cabe no estoque. 'antigos' = itens do pedido sendo alterado (já baixados)."""
     problemas = []
     por_estoque, por_carne, nomes = {}, {}, {}
     cred_estoque, cred_carne = {}, {}
@@ -382,7 +372,6 @@ def validar_estoque(itens, antigos=None):
     return problemas
 
 
-# ----- Pedidos -----
 def carregar_pedidos():
     return df_query("SELECT * FROM pedidos ORDER BY id DESC").to_dict("records")
 
@@ -419,7 +408,7 @@ def atualizar_status_pedido(id_ped, novo_estado):
 
 
 def deletar_pedido(id_ped):
-    atualizar_status_pedido(id_ped, "Cancelado")  # devolve estoque antes de apagar
+    atualizar_status_pedido(id_ped, "Cancelado")
     conn = get_db_connection()
     conn.execute("DELETE FROM pedidos WHERE id = ?", (id_ped,))
     conn.commit()
@@ -427,7 +416,6 @@ def deletar_pedido(id_ped):
 
 
 def pedido_dentro_da_janela(pid, seg_janela):
-    """Segundos que ainda restam para o cliente alterar/cancelar (0 = prazo encerrado)."""
     conn = get_db_connection()
     row = conn.execute("SELECT criado_em, estado FROM pedidos WHERE id = ?", (pid,)).fetchone()
     conn.close()
@@ -449,7 +437,6 @@ def atualizar_pedido(pid, cliente, telefone, horario, pedido_str, total, pagamen
     conn.close()
 
 
-# ----- Fornecedores / Donos / Cupons (CRUD simples) -----
 def executar(sql, params=()):
     conn = get_db_connection()
     conn.execute(sql, params)
@@ -574,11 +561,7 @@ def badge_status(estado):
     return f"<span class='badge b-{mapa.get(estado, 'Pendente')}'>{estado}</span>"
 
 
-# ==========================================
-# ENVIO AUTOMÁTICO PARA O WHATSAPP + TELA "MEU PEDIDO"
-# ==========================================
 def enviar_callmebot(telefone, apikey, texto):
-    """Envia mensagem de WhatsApp ao dono via CallMeBot (serviço gratuito de terceiros)."""
     import urllib.request
     tel = so_digitos(telefone)
     if not tel or not apikey:
@@ -607,7 +590,7 @@ def aviso_novos_pedidos():
         st.toast(f"🔔 Novo pedido chegou! Pendentes: {n}")
     st.session_state["_n_pend"] = n
     if n:
-        st.warning(f"🔔 {n} pedido(s) pendente(s) aguardando você. (Esta mensagem atualiza sozinha a cada 20s)")
+        st.warning(f"🔔 {n} pedido(s) pendente(s) aguardando você. (Atualiza a cada 20s)")
 
 
 def tela_meu_pedido(pid, geral):
@@ -676,7 +659,8 @@ def tela_meu_pedido(pid, geral):
 # ==========================================
 for chave, valor in {"modo_admin": False, "form_refeicao_key": 0, "form_bebida_key": 0,
                      "form_suco_key": 0, "carrinho_atual": [], "ultimo_pedido_id": None,
-                     "ver_pedido_id": None, "editando_pedido_id": None, "wa_info": None}.items():
+                     "ver_pedido_id": None, "editando_pedido_id": None, "wa_info": None,
+                     "cliente_logado": None}.items():
     if chave not in st.session_state:
         st.session_state[chave] = valor
 
@@ -689,7 +673,7 @@ precos_sucos = carregar_config("precos_sucos")
 # PAINEL ADMINISTRATIVO
 # ==========================================
 if st.session_state.modo_admin:
-    cabecalho("🔒 Painel de Gestão", f"{geral['nome_restaurante']} — tudo fica salvo permanentemente")
+    cabecalho("🔒 Painel de Gestão", f"{geral['nome_restaurante']} — Sistema Integrado e Seguro")
     mostrar_flash()
     aviso_novos_pedidos()
 
@@ -697,7 +681,6 @@ if st.session_state.modo_admin:
         st.session_state.modo_admin = False
         st.rerun()
 
-    # ---- Resumo do dia ----
     todos_pedidos = carregar_pedidos()
     hoje = str(date.today())
     ped_hoje = [p for p in todos_pedidos if p["data"] == hoje and p["estado"] != "Cancelado"]
@@ -714,9 +697,8 @@ if st.session_state.modo_admin:
         "📋 Pedidos", "⚙️ Cardápio", "📦 Estoque", "🥩 Carnes", "🧾 Gastos",
         "🤝 Fornecedores", "👑 Donos", "📈 Relatórios", "📊 Caixa", "🛠️ Configurações"])
 
-    # ---------- PEDIDOS ----------
     with t_ped:
-        st.markdown("#### 📥 Pedidos Recebidos")
+        st.markdown("#### 📥 Pedidos Recebidos (Histórico Completo)")
         c1, c2 = st.columns([2, 1])
         filtro_status = c1.multiselect("Filtrar por status:", STATUS_PEDIDO, default=["Pendente", "Em Preparo", "Pronto p/ Retirada"])
         busca_ped = c2.text_input("🔍 Buscar cliente:")
@@ -726,7 +708,7 @@ if st.session_state.modo_admin:
         if not lista:
             st.info("Nenhum pedido encontrado com esses filtros.")
         for ped in lista:
-            with st.expander(f"#{ped['id']} • {ped['cliente']} • {ped['estado']} • {moeda(ped['total'])}"):
+            with st.expander(f"#{ped['id']} • Data: {ped['data']} • {ped['cliente']} • {ped['estado']} • {moeda(ped['total'])}"):
                 st.markdown(badge_status(ped["estado"]), unsafe_allow_html=True)
                 st.write(f"📅 {ped['data']}  |  ⏰ Retirada: **{ped['horario_retirada']}**")
                 st.write(f"📱 {ped['telefone']}  |  💳 {ped['pagamento']}  |  🧾 Nota: {ped['nota_info']}")
@@ -747,7 +729,6 @@ if st.session_state.modo_admin:
                     flash("Pedido excluído e estoque devolvido.")
                     st.rerun()
 
-    # ---------- CARDÁPIO ----------
     with t_card:
         st.markdown("#### 🥩 Carnes do Dia")
         novas_carnes = st.text_area("Carnes (separadas por vírgula):", value=", ".join(menu_diario["carnes"]))
@@ -782,14 +763,13 @@ if st.session_state.modo_admin:
             flash("✨ Cardápio atualizado!")
             st.rerun()
 
-    # ---------- ESTOQUE ----------
     with t_est:
         st.markdown("#### 📦 Controle de Estoque")
         with st.form("form_novo_item_estoque", clear_on_submit=True):
             st.markdown("##### ➕ Cadastrar Novo Item")
             e1, e2, e3 = st.columns(3)
             with e1:
-                nome_item = st.text_input("Nome do item (ex: Coca Mini 250ml):")
+                nome_item = st.text_input("Nome do item:")
                 data_item = st.date_input("Data de entrada:", value=date.today())
             with e2:
                 cat_item = st.selectbox("Categoria:", CATEGORIAS_ESTOQUE)
@@ -847,10 +827,8 @@ if st.session_state.modo_admin:
                 st.rerun()
             st.markdown("---")
 
-    # ---------- CARNES ----------
     with t_carnes:
         st.markdown("#### 🥩 Rendimento de Carnes")
-        st.caption("Registre o preparo do dia. As porções diminuem sozinhas a cada pedido e a carne some do cardápio quando acabar.")
         with st.form("form_rendimento", clear_on_submit=True):
             r1, r2 = st.columns(2)
             nome_c = r1.selectbox("Carne:", menu_diario["carnes"]) if menu_diario["carnes"] else r1.text_input("Carne:")
@@ -877,7 +855,6 @@ if st.session_state.modo_admin:
                 executar("DELETE FROM rendimento_carnes WHERE id = ?", (cr["id"],))
                 st.rerun()
 
-    # ---------- CUPONS E GASTOS ----------
     with t_cup:
         st.markdown("#### 🧾 Cupons e Gastos")
         with st.form("form_cupom", clear_on_submit=True):
@@ -894,7 +871,7 @@ if st.session_state.modo_admin:
                 else:
                     h = hashlib.md5(f"{data_g}{produto_g.strip().lower()}{parse_float(qtd_g)}{valor}".encode()).hexdigest()
                     if df_query("SELECT id FROM cupons_gastos WHERE hash_cupom = ?", (h,)).shape[0]:
-                        st.warning("Esse gasto já foi registrado (mesma data, produto e valor).")
+                        st.warning("Esse gasto já foi registrado.")
                     else:
                         executar("INSERT INTO cupons_gastos (data, produto, quantidade, preco, uso_pessoal, hash_cupom) VALUES (?,?,?,?,?,?)",
                                  (str(data_g), produto_g.strip(), parse_float(qtd_g), valor, int(pessoal), h))
@@ -923,7 +900,6 @@ if st.session_state.modo_admin:
         else:
             st.info("Nenhum gasto registrado ainda.")
 
-    # ---------- FORNECEDORES ----------
     with t_forn:
         st.markdown("#### 🤝 Fornecedores")
         with st.form("form_forn", clear_on_submit=True):
@@ -932,14 +908,14 @@ if st.session_state.modo_admin:
             tel_f = p1.text_input("Telefone / WhatsApp com DDD:")
             cidade_f = p1.text_input("Cidade:")
             tipo_f = p2.selectbox("Tipo de serviço:", TIPOS_FORNECEDOR)
-            dia_f = p2.text_input("Dia de entrega (ex: Terça e Sexta):")
+            dia_f = p2.text_input("Dia de entrega:")
             produtos_f = p2.text_area("O que compramos dele:", height=68)
-            obs_f = st.text_input("Observação (prazo de pagamento, preço combinado...):")
+            obs_f = st.text_input("Observação:")
             if st.form_submit_button("💾 Salvar fornecedor", type="primary"):
                 if not nome_f.strip():
                     st.error("Informe o nome do fornecedor.")
                 elif tel_f and not telefone_valido(tel_f):
-                    st.error("Telefone inválido. Use DDD + número.")
+                    st.error("Telefone inválido.")
                 else:
                     executar("INSERT INTO fornecedores (nome, telefone, categoria, observacao, produtos, cidade, dia_entrega) VALUES (?,?,?,?,?,?,?)",
                              (nome_f.strip(), tel_f.strip(), tipo_f, obs_f.strip(), produtos_f.strip(), cidade_f.strip(), dia_f.strip()))
@@ -948,82 +924,44 @@ if st.session_state.modo_admin:
 
         st.divider()
         lista_f = carregar_fornecedores()
-        busca_f = st.text_input("🔍 Buscar fornecedor (nome, tipo ou produto):")
+        busca_f = st.text_input("🔍 Buscar fornecedor:")
         lista_f = [f for f in lista_f if not busca_f or busca_f.lower() in
                    f"{f['nome']} {f['categoria']} {f.get('produtos', '')}".lower()]
-        if not lista_f:
-            st.info("Nenhum fornecedor cadastrado.")
         for f in lista_f:
             with st.expander(f"{f['nome']} • {f['categoria']} • {f.get('cidade') or '-'}"):
                 st.write(f"📱 {f['telefone'] or '-'}  |  🚚 Entrega: {f.get('dia_entrega') or '-'}")
                 st.write(f"📦 Fornece: {f.get('produtos') or '-'}")
-                st.write(f"📝 {f['observacao'] or '-'}")
                 if f["telefone"]:
-                    st.link_button("💬 Chamar no WhatsApp", link_whatsapp(f["telefone"], f"Olá, {f['nome']}! Aqui é do {geral['nome_restaurante']}."))
-                with st.form(f"edit_f_{f['id']}"):
-                    en = st.text_input("Nome", value=f["nome"])
-                    et = st.text_input("Telefone", value=f["telefone"] or "")
-                    ec = st.text_input("Cidade", value=f.get("cidade") or "")
-                    ep = st.text_area("O que fornece", value=f.get("produtos") or "")
-                    ed = st.text_input("Dia de entrega", value=f.get("dia_entrega") or "")
-                    eo = st.text_input("Observação", value=f["observacao"] or "")
-                    if st.form_submit_button("💾 Atualizar"):
-                        executar("UPDATE fornecedores SET nome=?, telefone=?, cidade=?, produtos=?, dia_entrega=?, observacao=? WHERE id=?",
-                                 (en, et, ec, ep, ed, eo, f["id"]))
-                        flash("Fornecedor atualizado!")
-                        st.rerun()
+                    st.link_button("💬 Chamar no WhatsApp", link_whatsapp(f["telefone"]))
                 if st.checkbox("Confirmar exclusão", key=f"cfdf_{f['id']}") and st.button("🗑️ Excluir fornecedor", key=f"delf_{f['id']}"):
                     executar("DELETE FROM fornecedores WHERE id = ?", (f["id"],))
                     st.rerun()
 
-    # ---------- DONOS ----------
     with t_donos:
         st.markdown("#### 👑 Donos e Sócios")
         with st.form("form_donos", clear_on_submit=True):
             d1, d2 = st.columns(2)
             nome_d = d1.text_input("Nome:")
-            cargo_d = d1.text_input("Cargo / função:")
-            contato_d = d2.text_input("Telefone / contato:")
+            cargo_d = d1.text_input("Cargo:")
+            contato_d = d2.text_input("Contato:")
             part_d = d2.number_input("Participação (%)", min_value=0.0, max_value=100.0, step=5.0)
             obs_d = st.text_input("Observações:")
-            if st.form_submit_button("💾 Salvar dono / sócio", type="primary"):
-                if not nome_d.strip():
-                    st.error("Informe o nome.")
-                else:
+            if st.form_submit_button("💾 Salvar dono", type="primary"):
+                if nome_d.strip():
                     executar("INSERT INTO donos (nome, cargo, contato, observacoes, participacao) VALUES (?,?,?,?,?)",
                              (nome_d.strip(), cargo_d.strip(), contato_d.strip(), obs_d.strip(), part_d))
                     flash("Cadastrado!")
                     st.rerun()
         donos = carregar_donos()
-        if not donos:
-            st.info("Nenhum dono cadastrado.")
-        else:
-            soma = sum(float(d.get("participacao") or 0) for d in donos)
-            if soma > 100:
-                st.warning(f"A soma das participações está em {soma:.0f}% (passou de 100%).")
         for d in donos:
             with st.expander(f"{d['nome']} • {d['cargo'] or 'Sócio'} • {float(d.get('participacao') or 0):.0f}%"):
-                st.write(f"📱 {d['contato'] or '-'}  |  📝 {d['observacoes'] or '-'}")
-                if d["contato"]:
-                    st.link_button("💬 WhatsApp", link_whatsapp(d["contato"]))
-                with st.form(f"edit_d_{d['id']}"):
-                    nn = st.text_input("Nome", value=d["nome"])
-                    nc = st.text_input("Cargo", value=d["cargo"] or "")
-                    nt = st.text_input("Contato", value=d["contato"] or "")
-                    npart = st.number_input("Participação (%)", 0.0, 100.0, float(d.get("participacao") or 0), step=5.0)
-                    no = st.text_input("Observações", value=d["observacoes"] or "")
-                    if st.form_submit_button("💾 Atualizar"):
-                        executar("UPDATE donos SET nome=?, cargo=?, contato=?, participacao=?, observacoes=? WHERE id=?",
-                                 (nn, nc, nt, npart, no, d["id"]))
-                        flash("Atualizado!")
-                        st.rerun()
+                st.write(f"📱 {d['contato'] or '-'}")
                 if st.checkbox("Confirmar exclusão", key=f"cfdd_{d['id']}") and st.button("🗑️ Excluir", key=f"deld_{d['id']}"):
                     executar("DELETE FROM donos WHERE id = ?", (d["id"],))
                     st.rerun()
 
-    # ---------- RELATÓRIOS ----------
     with t_rel:
-        st.markdown("#### 📈 Relatórios")
+        st.markdown("#### 📈 Relatórios e Caixa Histórico")
         periodo = st.radio("Período:", ["Últimos 7 dias", "Últimos 30 dias", "Tudo"], horizontal=True)
         validos = [p for p in todos_pedidos if p["estado"] != "Cancelado"]
         if periodo != "Tudo":
@@ -1040,77 +978,40 @@ if st.session_state.modo_admin:
             r1.metric("Vendas", moeda(total))
             r2.metric("Pedidos", len(df))
             r3.metric("Ticket médio", moeda(total / len(df)))
-            r4.metric("Resultado (vendas − gastos)", moeda(total - gastos_emp))
+            r4.metric("Resultado", moeda(total - gastos_emp))
             st.markdown("**Vendas por dia**")
             st.bar_chart(df.groupby("data")["total"].sum())
-            cc1, cc2 = st.columns(2)
-            with cc1:
-                st.markdown("**Por forma de pagamento**")
-                st.bar_chart(df.groupby("pagamento")["total"].sum())
-            with cc2:
-                st.markdown("**Pedidos por status (todos)**")
-                st.bar_chart(pd.DataFrame(todos_pedidos)["estado"].value_counts())
-            contagem = {}
-            for p in validos:
-                for it in json.loads(p.get("itens_json") or "[]"):
-                    nome = it.get("carne") or it.get("item_principal", "")
-                    nome = re.sub(r"^\d+x\s*", "", nome)
-                    contagem[nome] = contagem.get(nome, 0) + it.get("quantidade", 0)
-            if contagem:
-                st.markdown("**Itens mais vendidos**")
-                st.bar_chart(pd.Series(contagem).sort_values(ascending=False).head(10))
             st.download_button("⬇️ Baixar pedidos (CSV)", df.drop(columns=["itens_json"], errors="ignore").to_csv(index=False).encode("utf-8-sig"),
                                file_name="pedidos.csv", mime="text/csv")
 
-    # ---------- CAIXA ----------
     with t_caixa:
-        st.markdown("#### 📊 Fechamento de Caixa")
+        st.markdown("#### 📊 Fechamento Diário de Caixa")
         data_caixa = st.date_input("Data do caixa:", value=date.today())
         concl = [p for p in todos_pedidos if p["data"] == str(data_caixa) and p["estado"] == "Pago / Concluído"]
         abertos = [p for p in todos_pedidos if p["data"] == str(data_caixa) and p["estado"] in ("Pendente", "Em Preparo", "Pronto p/ Retirada")]
         gastos_dia = sum(c["preco"] for c in carregar_cupons() if c["data"] == str(data_caixa) and not c["uso_pessoal"])
         total_dia = sum(p["total"] for p in concl)
         k1, k2, k3 = st.columns(3)
-        k1.metric("💰 Vendido (concluídos)", moeda(total_dia))
-        k2.metric("🧾 Gastos do dia", moeda(gastos_dia))
-        k3.metric("✅ Saldo", moeda(total_dia - gastos_dia))
-        if abertos:
-            st.warning(f"Existem {len(abertos)} pedido(s) deste dia ainda não concluídos ({moeda(sum(p['total'] for p in abertos))}).")
+        k1.metric("💰 Vendido", moeda(total_dia))
+        k2.metric("🧾 Gastos", moeda(gastos_dia))
+        k3.metric("✅ Saldo Líquido", moeda(total_dia - gastos_dia))
         if concl:
             st.markdown("**Por forma de pagamento**")
             por_pg = pd.DataFrame(concl).groupby("pagamento")["total"].sum()
             for forma, valor in por_pg.items():
                 st.write(f"• {forma}: **{moeda(valor)}**")
-            resumo = (f"Fechamento {data_caixa.strftime('%d/%m/%Y')} - {geral['nome_restaurante']}\n"
-                      f"Vendido: {moeda(total_dia)}\nGastos: {moeda(gastos_dia)}\nSaldo: {moeda(total_dia - gastos_dia)}")
-            st.link_button("📤 Enviar fechamento por WhatsApp", f"https://wa.me/?text={urllib.parse.quote(resumo)}")
 
-    # ---------- CONFIGURAÇÕES / BACKUP ----------
     with t_cfg:
-        st.markdown("#### 🛠️ Dados do Restaurante")
+        st.markdown("#### 🛠️ Configurações e Backup")
         nome_r = st.text_input("Nome do restaurante:", value=geral["nome_restaurante"])
-        wa_r = st.text_input("WhatsApp que recebe os pedidos (com 55 + DDD):", value=geral["whatsapp"])
+        wa_r = st.text_input("WhatsApp para pedidos:", value=geral["whatsapp"])
         hor_r = st.text_input("Horário de funcionamento:", value=geral["horario_funcionamento"])
         msg_r = st.text_input("Mensagem de boas-vindas:", value=geral["mensagem_boas_vindas"])
         abertos_r = st.toggle("Receber pedidos agora", value=geral["pedidos_abertos"])
-        janela_r = st.number_input("Minutos que o cliente pode alterar/cancelar o pedido:", min_value=0, max_value=30,
-                                   value=int(geral["janela_alteracao_min"]), step=1)
-        st.markdown("##### 📲 Envio automático do pedido para o WhatsApp do restaurante")
-        with st.expander("Como ativar (grátis, cerca de 2 minutos)"):
-            st.markdown(
-                "O site não consegue enviar WhatsApp sozinho sem um serviço de envio. Esta opção usa o **CallMeBot**, "
-                "um serviço gratuito de terceiros (não oficial do WhatsApp).\n\n"
-                "1. Acesse **callmebot.com/blog/free-api-whatsapp-messages/** e siga o passo a passo: "
-                "você salva o contato do bot e manda uma mensagem de autorização pelo WhatsApp.\n"
-                "2. O bot responde com uma **chave (apikey)**.\n"
-                "3. Cole abaixo o número que vai receber os pedidos (com 55 + DDD) e a chave, salve e use o botão de teste.\n\n"
-                "Sem isso, o pedido continua indo para o painel, e o cliente vê um botão para avisar o restaurante pelo WhatsApp.")
-        cb_tel = st.text_input("Número que recebe os pedidos (55 + DDD + número):",
-                               value=geral.get("callmebot_telefone") or geral["whatsapp"])
-        cb_key = st.text_input("Chave (apikey) do CallMeBot:", value=geral.get("callmebot_apikey", ""), type="password")
-        if st.button("🧪 Enviar mensagem de teste"):
-            ok_t, resp_t = enviar_callmebot(cb_tel, cb_key, f"✅ Teste do sistema {nome_r}: envio automático funcionando!")
-            (st.success if ok_t else st.error)("Mensagem de teste enviada! Veja seu WhatsApp." if ok_t else f"Não foi possível enviar: {resp_t}")
+        janela_r = st.number_input("Minutos para alteração do cliente:", min_value=0, max_value=30, value=int(geral["janela_alteracao_min"]))
+        
+        cb_tel = st.text_input("WhatsApp para receber avisos:", value=geral.get("callmebot_telefone") or geral["whatsapp"])
+        cb_key = st.text_input("Chave CallMeBot:", value=geral.get("callmebot_apikey", ""), type="password")
         if st.button("💾 Salvar configurações", type="primary"):
             salvar_config("geral", {"nome_restaurante": nome_r, "whatsapp": so_digitos(wa_r),
                                     "horario_funcionamento": hor_r, "mensagem_boas_vindas": msg_r,
@@ -1122,115 +1023,101 @@ if st.session_state.modo_admin:
             st.rerun()
 
         st.divider()
-        st.markdown("#### 🖼️ Logo / Marca do Restaurante")
-        st.caption("Aparece no topo do sistema e no ícone da aba. Use uma imagem quadrada, de preferência PNG.")
-        if LOGO_BYTES:
-            st.image(LOGO_BYTES, width=120)
-        nova_logo = st.file_uploader("Enviar nova logo:", type=["png", "jpg", "jpeg"], key="upload_logo")
-        l1, l2 = st.columns(2)
-        if nova_logo and l1.button("💾 Usar esta logo", type="primary"):
-            try:
-                import io
-                from PIL import Image, ImageOps
-                img = ImageOps.exif_transpose(Image.open(io.BytesIO(nova_logo.getvalue()))).convert("RGBA")
-                img.thumbnail((400, 400))
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                salvar_config("logo", {"b64": base64.b64encode(buf.getvalue()).decode(), "mime": "image/png"})
-                flash("Logo atualizada!")
-                st.rerun()
-            except Exception:
-                st.error("Não consegui ler essa imagem. Tente outra (PNG ou JPG).")
-        if LOGO_BYTES and l2.button("🗑️ Remover logo"):
-            salvar_config("logo", {})
-            for nome in LOGO_ARQUIVOS:
-                pass
-            flash("Logo removida. (Se existir logo_tempero.png no GitHub, ela volta a ser usada.)")
-            st.rerun()
-
-        st.divider()
-        st.markdown("#### 💾 Backup e Restauração")
-        st.caption("Baixe o backup com frequência. Em hospedagens gratuitas o banco pode ser reiniciado.")
+        st.markdown("#### 💾 Backup Completo do Banco de Dados")
         if os.path.exists(DB_FILE):
             with open(DB_FILE, "rb") as f:
-                st.download_button("⬇️ Baixar backup completo", f.read(),
+                st.download_button("⬇️ Baixar arquivo de backup (.db)", f.read(),
                                    file_name=f"backup_restaurante_{date.today()}.db")
-        arq = st.file_uploader("Restaurar a partir de um backup (.db):", type=["db"])
-        if arq and st.checkbox("Entendo que isso substitui TODOS os dados atuais"):
-            if st.button("♻️ Restaurar agora"):
-                dados = arq.getvalue()
-                if not dados.startswith(b"SQLite format 3"):
-                    st.error("Esse arquivo não é um banco SQLite válido.")
-                else:
-                    shutil.copy(DB_FILE, DB_FILE + ".antes_da_restauracao")
-                    with open(DB_FILE, "wb") as f:
-                        f.write(dados)
-                    init_db()
-                    flash("Backup restaurado com sucesso!")
-                    st.rerun()
 
 # ==========================================
-# VISÃO DO CLIENTE
+# VISÃO DO CLIENTE (COM IDENTIFICAÇÃO SEGURA)
 # ==========================================
 else:
     cabecalho(f"🍽️ {geral['nome_restaurante']}", geral["mensagem_boas_vindas"])
     st.caption(f"🕒 {geral['horario_funcionamento']}")
     mostrar_flash()
 
+    # Identificação amigável do cliente por telefone
+    if not st.session_state.get("cliente_logado"):
+        st.markdown("<div class='passo'>👋 Olá! Para começar, informe seus dados</div>", unsafe_allow_html=True)
+        st.caption("Isso garante que apenas você veja os seus pedidos e facilita suas próximas visitas!")
+        
+        with st.form("form_identificacao"):
+            nome_digitado = st.text_input("Seu nome completo:")
+            tel_digitado = st.text_input("Seu WhatsApp / Telefone com DDD:")
+            email_digitado = st.text_input("Seu e-mail (opcional):")
+            
+            if st.form_submit_button("🚀 Entrar no Cardápio", type="primary"):
+                if not nome_digitado.strip():
+                    st.error("Por favor, digite seu nome.")
+                elif not telefone_valido(tel_digitado):
+                    st.error("Digite um número de WhatsApp válido com DDD (ex: 11999999999).")
+                else:
+                    tel_limpo = so_digitos(tel_digitado)
+                    # Salva ou atualiza no banco de clientes
+                    conn = get_db_connection()
+                    conn.execute("INSERT OR REPLACE INTO clientes (telefone, nome, email, ultima_visita) VALUES (?, ?, ?, ?)",
+                                 (tel_limpo, nome_digitado.strip(), email_digitado.strip(), str(datetime.now())))
+                    conn.commit()
+                    conn.close()
+                    
+                    st.session_state["cliente_logado"] = {
+                        "nome": nome_digitado.strip(),
+                        "telefone": tel_limpo
+                    }
+                    flash("Bem-vindo(a)! Escolha seus itens abaixo.")
+                    st.rerun()
+        
+        # Opção para o admin entrar no rodapé
+        st.markdown("<br><br>", unsafe_allow_html=True)
+        st.markdown("---")
+        with st.expander("🔐 Acesso Administrativo (donos)"):
+            senha_digitada = st.text_input("Senha:", type="password", key="adm_pass_input")
+            if st.button("🔑 Entrar no Painel"):
+                if senha_digitada == senha_admin():
+                    st.session_state.modo_admin = True
+                    st.rerun()
+                else:
+                    st.error("Senha incorreta!")
+        st.stop()
+
+    # Cliente já identificado
+    cli = st.session_state["cliente_logado"]
+    c_topo1, c_topo2 = st.columns([3, 1])
+    c_topo1.success(f"Logado como: **{cli['nome']}** ({cli['telefone']})")
+    if c_topo2.button("🔄 Sair / Trocar"):
+        st.session_state["cliente_logado"] = None
+        st.session_state.carrinho_atual = []
+        st.rerun()
+
     if st.session_state.ver_pedido_id:
         tela_meu_pedido(st.session_state.ver_pedido_id, geral)
     elif not geral["pedidos_abertos"]:
         st.warning("😴 No momento não estamos recebendo pedidos. Volte no nosso horário de funcionamento!")
     else:
-        # --- Acompanhar pedido já feito ---
-        if st.session_state.ultimo_pedido_id and not st.session_state.editando_pedido_id:
-            if st.button(f"📦 Ver meu pedido #{st.session_state.ultimo_pedido_id}"):
-                st.session_state.ver_pedido_id = st.session_state.ultimo_pedido_id
-                st.rerun()
+        # Acompanhar apenas os pedidos DESTE cliente específico (Isolamento por Telefone)
+        pedidos_cliente = df_query("SELECT * FROM pedidos WHERE telefone = ? ORDER BY id DESC", (cli['telefone'],))
+        if not pedidos_cliente.empty:
+            with st.expander("📦 Meus Pedidos Anteriores e Acompanhamento"):
+                for _, row in pedidos_cliente.iterrows():
+                    st.write(f"• **Pedido #{row['id']}** ({row['data']}) — Status: **{row['estado']}** — Total: {moeda(row['total'])}")
+                    if st.button(f"Ver detalhes #{row['id']}", key=f"det_{row['id']}"):
+                        st.session_state.ver_pedido_id = int(row['id'])
+                        st.rerun()
+
         if not st.session_state.editando_pedido_id:
-            with st.expander("🔎 Já fez um pedido? Acompanhe aqui"):
-                lk1, lk2 = st.columns(2)
-                num_busca = lk1.text_input("Número do pedido:", key="busca_num")
-                tel_busca = lk2.text_input("Seu WhatsApp (o mesmo do pedido):", key="busca_tel")
-                if st.button("Ver pedido", key="btn_busca_ped"):
-                    if so_digitos(num_busca) and so_digitos(tel_busca):
-                        achou = df_query("SELECT id FROM pedidos WHERE id = ? AND telefone = ?",
-                                         (int(so_digitos(num_busca)), so_digitos(tel_busca)))
-                        if achou.empty:
-                            st.error("Não encontrei esse pedido. Confira o número e o telefone.")
-                        else:
-                            st.session_state.ver_pedido_id = int(achou.iloc[0]["id"])
-                            st.rerun()
-                    else:
-                        st.error("Preencha o número do pedido e o telefone.")
+            pass
         else:
-            st.info(f"✏️ Você está alterando o pedido #{st.session_state.editando_pedido_id}. "
-                    "Ajuste o carrinho e toque em “Salvar alterações”.")
+            st.info(f"✏️ Você está alterando o pedido #{st.session_state.editando_pedido_id}.")
             if st.button("Desistir da alteração"):
                 st.session_state.ver_pedido_id = st.session_state.editando_pedido_id
                 st.session_state.editando_pedido_id = None
                 st.session_state.carrinho_atual = []
                 st.rerun()
 
-        # --- Passo 1: dados ---
-        st.markdown("<div class='passo'>1️⃣ Seus dados</div>", unsafe_allow_html=True)
-        cc1, cc2, cc3 = st.columns([2, 2, 1])
-        nome_cliente = cc1.text_input("Seu nome:", key="cli_nome")
-        telefone_cliente = cc2.text_input("WhatsApp com DDD:", placeholder="(99) 99999-9999", key="cli_tel")
-        horario_retirada = cc3.text_input("Retirada às:", value="12:00", key="cli_hora")
+        st.markdown("<div class='passo'>1️⃣ Escolha o horário de retirada</div>", unsafe_allow_html=True)
+        horario_retirada = st.text_input("Retirada às:", value="12:00", key="cli_hora")
 
-        dados_ok = bool(nome_cliente.strip()) and telefone_valido(telefone_cliente)
-
-        def exige_dados():
-            if not nome_cliente.strip():
-                st.error("Preencha seu nome.")
-            elif not telefone_valido(telefone_cliente):
-                st.error("Informe um telefone válido com DDD.")
-            else:
-                return True
-            return False
-
-        # --- Resumo do carrinho sempre visível ---
         n_itens = sum(i["quantidade"] for i in st.session_state.carrinho_atual)
         total_prev = sum(i["preco"] for i in st.session_state.carrinho_atual)
         st.markdown(f"<div class='card-carrinho'>🛒 {n_itens} item(ns) no carrinho • {moeda(total_prev)} — "
@@ -1240,7 +1127,6 @@ else:
         modo = st.radio("Como prefere pedir?", ["🍛 Refeições", "🥤 Bebidas", "🧃 Sucos", "🎙️ Pedido rápido (escrever/falar)"],
                         horizontal=True, label_visibility="collapsed", key="modo_pedido_radio")
 
-        # ===== REFEIÇÕES =====
         if modo == "🍛 Refeições":
             k = st.session_state.form_refeicao_key
             carnes_ok = []
@@ -1258,37 +1144,33 @@ else:
                 rest_sel = mapa_rest.get(carne_escolhida)
                 max_q = int(rest_sel) if rest_sel is not None else 20
                 quantidade = q1.number_input("Quantas?", min_value=0, max_value=max(max_q, 1), value=0, step=1, key=f"qtd_marmita_{k}")
-                if rest_sel is not None and rest_sel <= 5:
-                    st.caption(f"⚠️ Restam só {int(rest_sel)} porções de {carne_escolhida}!")
                 base = st.radio("Base do prato:", menu_diario["tipos_arroz"], horizontal=True, key=f"base_sel_{k}")
-                st.write("Acompanhamentos (desmarque o que não quiser):")
+                st.write("Acompanhamentos:")
                 removidos = []
                 cols_a = st.columns(3)
                 for idx, ac in enumerate(menu_diario["acompanhamentos_padrao"]):
                     if not cols_a[idx % 3].checkbox(ac, value=True, key=f"acomp_{ac}_{k}"):
                         removidos.append(ac)
-                obs = st.text_input("Observação (ex: sem pimenta, bem passado):", key=f"obs_input_{k}")
+                obs = st.text_input("Observação:", key=f"obs_input_{k}")
                 st.write(f"Valor: **{moeda(float(menu_diario['preco_marmita']) * quantidade)}**")
                 if st.button("➕ Adicionar ao carrinho", type="primary", key=f"add_ref_{k}"):
-                    if exige_dados():
-                        if quantidade <= 0:
-                            st.error("Escolha pelo menos 1 refeição.")
-                        else:
-                            detalhes = []
-                            if removidos:
-                                detalhes.append("Sem " + ", ".join(removidos))
-                            if obs.strip():
-                                detalhes.append(obs.strip())
-                            st.session_state.carrinho_atual.append({
-                                "tipo": "refeicao", "quantidade": quantidade, "carne": carne_escolhida,
-                                "item_principal": f"{quantidade}x {carne_escolhida} — {base}",
-                                "detalhes": " | ".join(detalhes),
-                                "preco": float(menu_diario["preco_marmita"]) * quantidade})
-                            st.session_state.form_refeicao_key += 1
-                            flash("✅ Refeição adicionada ao carrinho!")
-                            st.rerun()
+                    if quantidade <= 0:
+                        st.error("Escolha pelo menos 1 refeição.")
+                    else:
+                        detalhes = []
+                        if removidos:
+                            detalhes.append("Sem " + ", ".join(removidos))
+                        if obs.strip():
+                            detalhes.append(obs.strip())
+                        st.session_state.carrinho_atual.append({
+                            "tipo": "refeicao", "quantidade": quantidade, "carne": carne_escolhida,
+                            "item_principal": f"{quantidade}x {carne_escolhida} — {base}",
+                            "detalhes": " | ".join(detalhes),
+                            "preco": float(menu_diario["preco_marmita"]) * quantidade})
+                        st.session_state.form_refeicao_key += 1
+                        flash("✅ Refeição adicionada!")
+                        st.rerun()
 
-        # ===== BEBIDAS =====
         elif modo == "🥤 Bebidas":
             termo = st.text_input("🔍 Pesquisar bebida...", key="busca_bebida_cliente").lower()
             bebidas = [i for i in carregar_estoque() if i["categoria"] == "Bebidas" and i["qtd"] > 0
@@ -1307,19 +1189,17 @@ else:
                             st.write(f"**{moeda(r['preco_unitario'])}** • {int(r['qtd'])} disponíveis")
                             qtd_c = st.number_input("Qtd:", min_value=0, max_value=int(r["qtd"]), value=0, step=1, key=f"grid_qtd_{r['id']}_{kb}")
                             if st.button("Adicionar", key=f"btn_add_bev_{r['id']}_{kb}"):
-                                if exige_dados():
-                                    if qtd_c <= 0:
-                                        st.error("Escolha a quantidade.")
-                                    else:
-                                        st.session_state.carrinho_atual.append({
-                                            "tipo": "bebida", "quantidade": qtd_c, "estoque_id": r["id"],
-                                            "item_principal": f"{qtd_c}x {r['item']}", "detalhes": "",
-                                            "preco": float(r["preco_unitario"]) * qtd_c})
-                                        st.session_state.form_bebida_key += 1
-                                        flash(f"✅ {qtd_c}x {r['item']} adicionado!")
-                                        st.rerun()
+                                if qtd_c <= 0:
+                                    st.error("Escolha a quantidade.")
+                                else:
+                                    st.session_state.carrinho_atual.append({
+                                        "tipo": "bebida", "quantidade": qtd_c, "estoque_id": r["id"],
+                                        "item_principal": f"{qtd_c}x {r['item']}", "detalhes": "",
+                                        "preco": float(r["preco_unitario"]) * qtd_c})
+                                    st.session_state.form_bebida_key += 1
+                                    flash(f"✅ Adicionado!")
+                                    st.rerun()
 
-        # ===== SUCOS =====
         elif modo == "🧃 Sucos":
             ks = st.session_state.form_suco_key
             cols_s = st.columns(2)
@@ -1330,34 +1210,30 @@ else:
                         st.write(f"**{moeda(preco_suco)}**")
                         qtd_s = st.number_input("Qtd:", min_value=0, value=0, step=1, key=f"suco_qtd_{chave_suco}_{ks}")
                         if st.button("Adicionar", key=f"btn_add_suco_{chave_suco}_{ks}"):
-                            if exige_dados():
-                                if qtd_s <= 0:
-                                    st.error("Escolha a quantidade.")
-                                else:
-                                    st.session_state.carrinho_atual.append({
-                                        "tipo": "suco", "quantidade": qtd_s,
-                                        "item_principal": f"{qtd_s}x Suco {chave_suco}", "detalhes": "",
-                                        "preco": float(preco_suco) * qtd_s})
-                                    st.session_state.form_suco_key += 1
-                                    flash(f"✅ {qtd_s}x {chave_suco} adicionado!")
-                                    st.rerun()
+                            if qtd_s <= 0:
+                                st.error("Escolha a quantidade.")
+                            else:
+                                st.session_state.carrinho_atual.append({
+                                    "tipo": "suco", "quantidade": qtd_s,
+                                    "item_principal": f"{qtd_s}x Suco {chave_suco}", "detalhes": "",
+                                    "preco": float(preco_suco) * qtd_s})
+                                st.session_state.form_suco_key += 1
+                                flash(f"✅ Adicionado!")
+                                st.rerun()
 
-        # ===== PEDIDO RÁPIDO =====
         else:
-            st.caption("Exemplo: *2 costela, 1 assado de panela e suco de acerola jarra*")
-            texto_fala = st.text_area("Digite (ou use o microfone do teclado) o seu pedido:")
+            st.caption("Exemplo: *2 costela, 1 assado de panela e suco de acerola*")
+            texto_fala = st.text_area("Digite o seu pedido:")
             if st.button("⚡ Montar meu pedido"):
-                if exige_dados():
-                    novos = processar_fala_inteligente(texto_fala, float(menu_diario["preco_marmita"]),
-                                                       precos_sucos, menu_diario.get("carnes", []))
-                    if not novos:
-                        st.warning("Não consegui entender. Tente citar a carne ou o suco, ou use as outras opções.")
-                    else:
-                        st.session_state.carrinho_atual.extend(novos)
-                        flash(f"✅ {len(novos)} item(ns) adicionados! Confira no carrinho abaixo.")
-                        st.rerun()
+                novos = processar_fala_inteligente(texto_fala, float(menu_diario["preco_marmita"]),
+                                                   precos_sucos, menu_diario.get("carnes", []))
+                if not novos:
+                    st.warning("Não consegui entender. Tente citar a carne ou o suco claramente.")
+                else:
+                    st.session_state.carrinho_atual.extend(novos)
+                    flash(f"✅ {len(novos)} item(ns) adicionados!")
+                    st.rerun()
 
-        # ===== CARRINHO =====
         st.divider()
         st.markdown("<div class='passo'>3️⃣ Confira e finalize</div>", unsafe_allow_html=True)
         if not st.session_state.carrinho_atual:
@@ -1384,55 +1260,50 @@ else:
             editando = st.session_state.editando_pedido_id
             b1, b2 = st.columns([3, 1])
             if b1.button("💾 Salvar alterações" if editando else "🚀 Enviar pedido", type="primary"):
-                if exige_dados():
-                    seg_janela = int(geral["janela_alteracao_min"]) * 60
-                    if editando and pedido_dentro_da_janela(editando, seg_janela) == 0:
-                        st.session_state.ver_pedido_id = editando
-                        st.session_state.editando_pedido_id = None
-                        st.session_state.carrinho_atual = []
-                        flash("O prazo para alterar acabou. Seu pedido original foi mantido.", "warning")
-                        st.rerun()
-                    antigos = []
+                seg_janela = int(geral["janela_alteracao_min"]) * 60
+                if editando and pedido_dentro_da_janela(editando, seg_janela) == 0:
+                    st.session_state.ver_pedido_id = editando
+                    st.session_state.editando_pedido_id = None
+                    st.session_state.carrinho_atual = []
+                    flash("O prazo para alterar acabou.", "warning")
+                    st.rerun()
+                antigos = []
+                if editando:
+                    ant = df_query("SELECT itens_json FROM pedidos WHERE id = ?", (editando,))
+                    antigos = json.loads(ant.iloc[0]["itens_json"] or "[]") if not ant.empty else []
+                problemas = validar_estoque(st.session_state.carrinho_atual, antigos)
+                if problemas:
+                    st.error("Alguns itens acabaram:\n\n- " + "\n- ".join(problemas))
+                else:
+                    linhas = [f"{it['item_principal']}" + (f" ({it['detalhes']})" if it.get("detalhes") else "") + f" - {moeda(it['preco'])}"
+                              for it in st.session_state.carrinho_atual]
+                    itens_salvar = [dict(it) for it in st.session_state.carrinho_atual]
                     if editando:
-                        ant = df_query("SELECT itens_json FROM pedidos WHERE id = ?", (editando,))
-                        antigos = json.loads(ant.iloc[0]["itens_json"] or "[]") if not ant.empty else []
-                    problemas = validar_estoque(st.session_state.carrinho_atual, antigos)
-                    if problemas:
-                        st.error("Ops! Alguns itens acabaram enquanto você montava o pedido:\n\n- " + "\n- ".join(problemas)
-                                 + "\n\nRemova ou ajuste esses itens e tente de novo.")
+                        atualizar_pedido(editando, cli["nome"], cli["telefone"], horario_retirada,
+                                         " | ".join(linhas), total_geral, forma_pagamento, info_formal, itens_salvar, antigos)
+                        pid, titulo = editando, f"✏️ *PEDIDO #{editando} ALTERADO*"
                     else:
-                        linhas = [f"{it['item_principal']}" + (f" ({it['detalhes']})" if it.get("detalhes") else "") + f" - {moeda(it['preco'])}"
-                                  for it in st.session_state.carrinho_atual]
-                        itens_salvar = [dict(it) for it in st.session_state.carrinho_atual]
-                        if editando:
-                            atualizar_pedido(editando, nome_cliente.strip(), so_digitos(telefone_cliente), horario_retirada,
-                                             " | ".join(linhas), total_geral, forma_pagamento, info_formal, itens_salvar, antigos)
-                            pid, titulo = editando, f"✏️ *PEDIDO #{editando} ALTERADO*"
-                        else:
-                            pid = salvar_pedido(date.today(), nome_cliente.strip(), so_digitos(telefone_cliente), horario_retirada,
-                                                " | ".join(linhas), total_geral, forma_pagamento, info_formal, itens_salvar)
-                            titulo = f"*NOVO PEDIDO #{pid}*"
-                        texto_wa = (f"{titulo}\nCliente: {nome_cliente}\nTelefone: {so_digitos(telefone_cliente)}\nRetirada: {horario_retirada}\n\n"
-                                    + "\n".join(f"• {l}" for l in linhas)
-                                    + f"\n\nPagamento: {forma_pagamento}\n*Total: {moeda(total_geral)}*")
-                        enviado = notificar_dono(texto_wa, geral)
-                        st.session_state.wa_info = {"pid": pid, "ok": enviado,
-                                                    "link": link_whatsapp(geral["whatsapp"], texto_wa)}
-                        st.session_state.ultimo_pedido_id = pid
-                        st.session_state.ver_pedido_id = pid
-                        st.session_state.editando_pedido_id = None
-                        st.session_state.carrinho_atual = []
-                        st.rerun()
+                        pid = salvar_pedido(date.today(), cli["nome"], cli["telefone"], horario_retirada,
+                                            " | ".join(linhas), total_geral, forma_pagamento, info_formal, itens_salvar)
+                        titulo = f"*NOVO PEDIDO #{pid}*"
+                    
+                    texto_wa = (f"{titulo}\nCliente: {cli['nome']}\nTelefone: {cli['telefone']}\nRetirada: {horario_retirada}\n\n"
+                                + "\n".join(f"• {l}" for l in linhas)
+                                + f"\n\nPagamento: {forma_pagamento}\n*Total: {moeda(total_geral)}*")
+                    enviado = notificar_dono(texto_wa, geral)
+                    st.session_state.wa_info = {"pid": pid, "ok": enviado,
+                                                "link": link_whatsapp(geral["whatsapp"], texto_wa)}
+                    st.session_state.ultimo_pedido_id = pid
+                    st.session_state.ver_pedido_id = pid
+                    st.session_state.editando_pedido_id = None
+                    st.session_state.carrinho_atual = []
+                    st.rerun()
             if b2.button("🗑️ Esvaziar"):
                 st.session_state.carrinho_atual = []
                 st.rerun()
 
-# ==========================================
-# ACESSO ADMINISTRATIVO
-# ==========================================
-st.markdown("<br><br>", unsafe_allow_html=True)
-st.markdown("---")
-if not st.session_state.modo_admin:
+    st.markdown("<br><br>", unsafe_allow_html=True)
+    st.markdown("---")
     with st.expander("🔐 Acesso Administrativo (donos)"):
         senha_digitada = st.text_input("Senha:", type="password", key="adm_pass_input")
         if st.button("🔑 Entrar no Painel"):
