@@ -132,9 +132,10 @@ def init_db():
     add_coluna(c, "pedidos", "itens_json", "TEXT DEFAULT '[]'")
     add_coluna(c, "pedidos", "criado_em", "TEXT DEFAULT ''")
 
-    # Tabela para salvar clientes e facilitar o reconhecimento automático
+    # Tabela de clientes com contador de acessos/visitas
     c.execute("""CREATE TABLE IF NOT EXISTS clientes (
-        telefone TEXT PRIMARY KEY, nome TEXT, email TEXT, ultima_visita TEXT)""")
+        telefone TEXT PRIMARY KEY, nome TEXT, email TEXT, ultima_visita TEXT, total_acessos INTEGER DEFAULT 1)""")
+    add_coluna(c, "clientes", "total_acessos", "INTEGER DEFAULT 1")
 
     c.execute("SELECT COUNT(*) FROM configuracoes")
     if c.fetchone()[0] == 0:
@@ -686,17 +687,20 @@ if st.session_state.modo_admin:
     ped_hoje = [p for p in todos_pedidos if p["data"] == hoje and p["estado"] != "Cancelado"]
     pendentes = [p for p in todos_pedidos if p["estado"] in ("Pendente", "Em Preparo")]
     esgotados = [i for i in carregar_estoque() if i["categoria"] == "Bebidas" and i["qtd"] <= 0]
+    
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("📥 Pedidos hoje", len(ped_hoje))
     m2.metric("⏳ Em andamento", len(pendentes))
     m3.metric("💰 Vendas hoje", moeda(sum(p["total"] for p in ped_hoje)))
     m4.metric("🔴 Bebidas esgotadas", len(esgotados))
 
-    (t_ped, t_card, t_est, t_carnes, t_cup, t_forn, t_donos,
+    # Nova aba adicionada: 👥 Clientes
+    (t_ped, t_cli, t_card, t_est, t_carnes, t_cup, t_forn, t_donos,
      t_rel, t_caixa, t_cfg) = st.tabs([
-        "📋 Pedidos", "⚙️ Cardápio", "📦 Estoque", "🥩 Carnes", "🧾 Gastos",
+        "📋 Pedidos", "👥 Clientes", "⚙️ Cardápio", "📦 Estoque", "🥩 Carnes", "🧾 Gastos",
         "🤝 Fornecedores", "👑 Donos", "📈 Relatórios", "📊 Caixa", "🛠️ Configurações"])
 
+    # ---------- PEDIDOS ----------
     with t_ped:
         st.markdown("#### 📥 Pedidos Recebidos (Histórico Completo)")
         c1, c2 = st.columns([2, 1])
@@ -729,6 +733,67 @@ if st.session_state.modo_admin:
                     flash("Pedido excluído e estoque devolvido.")
                     st.rerun()
 
+    # ---------- ABA DE CLIENTES ----------
+    with t_cli:
+        st.markdown("#### 👥 Gestão e Relatório de Clientes")
+        clientes_db = df_query("SELECT * FROM clientes ORDER BY ultima_visita DESC")
+        
+        if clientes_db.empty:
+            st.info("Nenhum cliente cadastrado ainda.")
+        else:
+            total_clientes_cad = len(clientes_db)
+            
+            # Cruzando dados de pedidos com clientes para métricas avançadas
+            pedidos_validos = [p for p in todos_pedidos if p["estado"] != "Cancelado"]
+            
+            # Métricas Gerais de Clientes
+            cl1, cl2, cl3 = st.columns(3)
+            cl1.metric("👤 Total de Clientes no App", total_clientes_cad)
+            cl2.metric("📦 Total de Pedidos Realizados", len(pedidos_validos))
+            ticket_geral_cli = sum(p["total"] for p in pedidos_validos) / len(pedidos_validos) if pedidos_validos else 0
+            cl3.metric("💳 Média Gasta por Pedido", moeda(ticket_geral_cli))
+            
+            st.divider()
+            st.markdown("##### 🏆 Ranking de Quem Mais Compra e Frequência")
+            
+            # Montar estatísticas por cliente
+            estatisticas_clientes = []
+            for _, cli_row in clientes_db.iterrows():
+                tel = cli_row["telefone"]
+                peds_cli = [p for p in pedidos_validos if so_digitos(p["telefone"]) == tel]
+                qtd_pedidos = len(peds_cli)
+                valor_total_gasto = sum(p["total"] for p in peds_cli)
+                
+                # Calcular dias desde a última compra
+                dias_sem_comprar = "Nunca comprou"
+                if peds_cli:
+                    datas_peds = [datetime.strptime(p["data"], "%Y-%m-%d") for p in peds_cli if p.get("data")]
+                    if datas_peds:
+                        ultima_compra_dt = max(datas_peds)
+                        dias_dif = (datetime.now() - ultima_compra_dt).days
+                        dias_sem_comprar = f"{dias_dif} dia(s) atrás" if dias_dif > 0 else "Hoje"
+
+                estatisticas_clientes.append({
+                    "Nome": cli_row["nome"],
+                    "Telefone": tel,
+                    "E-mail": cli_row["email"] or "-",
+                    "Qtd Pedidos": qtd_pedidos,
+                    "Total Gasto": valor_total_gasto,
+                    "Acessos ao App": cli_row.get("total_acessos", 1),
+                    "Última Compra": dias_sem_comprar,
+                    "Último Acesso": str(cli_row["ultima_visita"])[:16]
+                })
+            
+            df_cli_stats = pd.DataFrame(estatisticas_clientes)
+            df_cli_stats = df_cli_stats.sort_values(by="Total Gasto", ascending=False)
+            
+            st.dataframe(df_cli_stats, use_container_width=True, hide_index=True)
+            
+            st.download_button("⬇️ Baixar Relatório de Clientes (CSV)", 
+                               df_cli_stats.to_csv(index=False).encode("utf-8-sig"),
+                               file_name="relatorio_clientes.csv", mime="text/csv")
+
+    # ---------- CARDÁPIO ----------
     with t_card:
         st.markdown("#### 🥩 Carnes do Dia")
         novas_carnes = st.text_area("Carnes (separadas por vírgula):", value=", ".join(menu_diario["carnes"]))
@@ -763,6 +828,7 @@ if st.session_state.modo_admin:
             flash("✨ Cardápio atualizado!")
             st.rerun()
 
+    # ---------- ESTOQUE ----------
     with t_est:
         st.markdown("#### 📦 Controle de Estoque")
         with st.form("form_novo_item_estoque", clear_on_submit=True):
@@ -827,6 +893,7 @@ if st.session_state.modo_admin:
                 st.rerun()
             st.markdown("---")
 
+    # ---------- CARNES ----------
     with t_carnes:
         st.markdown("#### 🥩 Rendimento de Carnes")
         with st.form("form_rendimento", clear_on_submit=True):
@@ -855,6 +922,7 @@ if st.session_state.modo_admin:
                 executar("DELETE FROM rendimento_carnes WHERE id = ?", (cr["id"],))
                 st.rerun()
 
+    # ---------- CUPONS E GASTOS ----------
     with t_cup:
         st.markdown("#### 🧾 Cupons e Gastos")
         with st.form("form_cupom", clear_on_submit=True):
@@ -900,6 +968,7 @@ if st.session_state.modo_admin:
         else:
             st.info("Nenhum gasto registrado ainda.")
 
+    # ---------- FORNECEDORES ----------
     with t_forn:
         st.markdown("#### 🤝 Fornecedores")
         with st.form("form_forn", clear_on_submit=True):
@@ -937,6 +1006,7 @@ if st.session_state.modo_admin:
                     executar("DELETE FROM fornecedores WHERE id = ?", (f["id"],))
                     st.rerun()
 
+    # ---------- DONOS ----------
     with t_donos:
         st.markdown("#### 👑 Donos e Sócios")
         with st.form("form_donos", clear_on_submit=True):
@@ -960,13 +1030,15 @@ if st.session_state.modo_admin:
                     executar("DELETE FROM donos WHERE id = ?", (d["id"],))
                     st.rerun()
 
+    # ---------- RELATÓRIOS (Com relatório de carnes e produtos que mais saem) ----------
     with t_rel:
-        st.markdown("#### 📈 Relatórios e Caixa Histórico")
+        st.markdown("#### 📈 Relatórios de Vendas e Pratos Mais Vendidos")
         periodo = st.radio("Período:", ["Últimos 7 dias", "Últimos 30 dias", "Tudo"], horizontal=True)
         validos = [p for p in todos_pedidos if p["estado"] != "Cancelado"]
         if periodo != "Tudo":
             limite = str(date.today() - timedelta(days=7 if "7" in periodo else 30))
             validos = [p for p in validos if p["data"] >= limite]
+            
         if not validos:
             st.info("Ainda não há vendas nesse período.")
         else:
@@ -979,11 +1051,47 @@ if st.session_state.modo_admin:
             r2.metric("Pedidos", len(df))
             r3.metric("Ticket médio", moeda(total / len(df)))
             r4.metric("Resultado", moeda(total - gastos_emp))
+            
+            st.markdown("---")
+            st.markdown("##### 🥩 Relatório de Carnes e Pratos Mais Vendidos")
+            
+            contagem_itens = {}
+            contagem_carnes = {}
+            
+            for p in validos:
+                for it in json.loads(p.get("itens_json") or "[]"):
+                    nome_item = it.get("item_principal", "")
+                    qtd_it = it.get("quantidade", 1)
+                    contagem_itens[nome_item] = contagem_itens.get(nome_item, 0) + qtd_it
+                    
+                    carne_item = it.get("carne")
+                    if carne_item:
+                        contagem_carnes[carne_item] = contagem_carnes.get(carne_item, 0) + qtd_it
+
+            col_r1, col_r2 = st.columns(2)
+            with col_r1:
+                st.markdown("**🔥 Carnes Mais Saídas**")
+                if contagem_carnes:
+                    df_carnes_mais = pd.DataFrame(list(contagem_carnes.items()), columns=["Carne", "Quantidade"]).sort_values(by="Quantidade", ascending=False)
+                    st.dataframe(df_carnes_mais, use_container_width=True, hide_index=True)
+                else:
+                    st.info("Sem dados de carnes no período.")
+            
+            with col_r2:
+                st.markdown("**⭐ Itens Mais Vendidos no Geral**")
+                if contagem_itens:
+                    df_itens_mais = pd.DataFrame(list(contagem_itens.items()), columns=["Item", "Quantidade"]).sort_values(by="Quantidade", ascending=False)
+                    st.dataframe(df_itens_mais, use_container_width=True, hide_index=True)
+                else:
+                    st.info("Sem dados de itens no período.")
+
+            st.markdown("---")
             st.markdown("**Vendas por dia**")
             st.bar_chart(df.groupby("data")["total"].sum())
             st.download_button("⬇️ Baixar pedidos (CSV)", df.drop(columns=["itens_json"], errors="ignore").to_csv(index=False).encode("utf-8-sig"),
                                file_name="pedidos.csv", mime="text/csv")
 
+    # ---------- CAIXA ----------
     with t_caixa:
         st.markdown("#### 📊 Fechamento Diário de Caixa")
         data_caixa = st.date_input("Data do caixa:", value=date.today())
@@ -1001,6 +1109,7 @@ if st.session_state.modo_admin:
             for forma, valor in por_pg.items():
                 st.write(f"• {forma}: **{moeda(valor)}**")
 
+    # ---------- CONFIGURAÇÕES ----------
     with t_cfg:
         st.markdown("#### 🛠️ Configurações e Backup")
         nome_r = st.text_input("Nome do restaurante:", value=geral["nome_restaurante"])
@@ -1054,10 +1163,15 @@ else:
                     st.error("Digite um número de WhatsApp válido com DDD (ex: 11999999999).")
                 else:
                     tel_limpo = so_digitos(tel_digitado)
-                    # Salva ou atualiza no banco de clientes
+                    
                     conn = get_db_connection()
-                    conn.execute("INSERT OR REPLACE INTO clientes (telefone, nome, email, ultima_visita) VALUES (?, ?, ?, ?)",
-                                 (tel_limpo, nome_digitado.strip(), email_digitado.strip(), str(datetime.now())))
+                    # Verifica se o cliente já existe para incrementar os acessos
+                    cli_antigo = conn.execute("SELECT total_acessos FROM clientes WHERE telefone = ?", (tel_limpo,)).fetchone()
+                    novos_acessos = (cli_antigo["total_acessos"] + 1) if cli_antigo else 1
+                    
+                    conn.execute("""INSERT OR REPLACE INTO clientes (telefone, nome, email, ultima_visita, total_acessos) 
+                                    VALUES (?, ?, ?, ?, ?)""",
+                                 (tel_limpo, nome_digitado.strip(), email_digitado.strip(), str(datetime.now()), novos_acessos))
                     conn.commit()
                     conn.close()
                     
@@ -1068,7 +1182,6 @@ else:
                     flash("Bem-vindo(a)! Escolha seus itens abaixo.")
                     st.rerun()
         
-        # Opção para o admin entrar no rodapé
         st.markdown("<br><br>", unsafe_allow_html=True)
         st.markdown("---")
         with st.expander("🔐 Acesso Administrativo (donos)"):
@@ -1095,7 +1208,6 @@ else:
     elif not geral["pedidos_abertos"]:
         st.warning("😴 No momento não estamos recebendo pedidos. Volte no nosso horário de funcionamento!")
     else:
-        # Acompanhar apenas os pedidos DESTE cliente específico (Isolamento por Telefone)
         pedidos_cliente = df_query("SELECT * FROM pedidos WHERE telefone = ? ORDER BY id DESC", (cli['telefone'],))
         if not pedidos_cliente.empty:
             with st.expander("📦 Meus Pedidos Anteriores e Acompanhamento"):
@@ -1105,9 +1217,7 @@ else:
                         st.session_state.ver_pedido_id = int(row['id'])
                         st.rerun()
 
-        if not st.session_state.editando_pedido_id:
-            pass
-        else:
+        if st.session_state.editando_pedido_id:
             st.info(f"✏️ Você está alterando o pedido #{st.session_state.editando_pedido_id}.")
             if st.button("Desistir da alteração"):
                 st.session_state.ver_pedido_id = st.session_state.editando_pedido_id
